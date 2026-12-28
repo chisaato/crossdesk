@@ -135,6 +135,15 @@ void ClipboardController::Initialize(bool sync_enabled) {
   if (!Clipboard::ChangeCount() && !sdl_clipboard_changes_.load() &&
       SDL_AddEventWatch(WatchClipboard, &sdl_clipboard_changes_))
     ++sdl_clipboard_changes_;
+  if (Clipboard::UseWaylandClipboard()) {
+    Clipboard::SetWaylandChangeCallback([this] {
+      if (event_type_ != 0) {
+        SDL_Event event{};
+        event.type = event_type_;
+        SDL_PushEvent(&event);
+      }
+    });
+  }
 #endif
   ResetLocalSamples(sync_enabled);
   sync_generation_.store(sync_enabled ? ++next_sync_generation_ : 0);
@@ -226,6 +235,9 @@ void ClipboardController::Shutdown() {
   sync_generation_.store(0);
   events_enabled_.store(false, std::memory_order_release);
 #if defined(__linux__) && !defined(__OHOS__)
+  if (Clipboard::UseWaylandClipboard()) {
+    Clipboard::SetWaylandChangeCallback(nullptr);
+  }
   if (sdl_clipboard_changes_.load()) {
     SDL_RemoveEventWatch(WatchClipboard, &sdl_clipboard_changes_);
     sdl_clipboard_changes_.store(0);
@@ -619,8 +631,15 @@ void ClipboardController::ApplyPendingWrite() {
     LOG_ERROR("Failed to write Windows clipboard text");
   }
 #else
-  const bool written = write->local.change == LocalChangeCount() &&
-                       SetLocalTextWithoutSync(std::move(write->text));
+  const auto current_change = LocalChangeCount();
+  const bool change_matches = write->local.change == current_change;
+  const bool written = change_matches && SetLocalTextWithoutSync(std::move(write->text));
+#if defined(__linux__) && !defined(__OHOS__)
+  if (Clipboard::UseWaylandClipboard()) {
+    LOG_INFO("Wayland clipboard apply remote text: written={} change_matches={} local_change={} current_change={}",
+             written, change_matches, write->local.change, current_change);
+  }
+#endif
 #endif
   if (written && source) pending_text_devices_ = TextViewerDevices(source->device_preference_key_);
   if (write->complete) write->complete(written);
@@ -767,7 +786,13 @@ void ClipboardController::HandleLocalUpdate(LocalUpdate update) {
   std::erase_if(expired_reads_, [change](const auto& item) { return item.second != change; });
 #endif
   const bool poll_contents = !change || kPollClipboardContents;
+#if defined(__linux__) && !defined(__OHOS__)
+  const auto poll_interval = (poll_contents && !Clipboard::UseWaylandClipboard())
+                                 ? std::chrono::seconds(2)
+                                 : std::chrono::milliseconds(250);
+#else
   const auto poll_interval = poll_contents ? std::chrono::seconds(2) : std::chrono::milliseconds(250);
+#endif
   next_poll_ = now + poll_interval;
   if (!poll_contents && sampled_change_ == change) {
     paused_text_ = {};
@@ -960,9 +985,17 @@ void ClipboardController::HandleLocalUpdate(LocalUpdate update) {
   // connected controller must not receive text that predates its connection.
   if (baseline) return;
   for (const auto& id : owner_.ConnectedControllers()) {
-    if (owner_.IsAuthorizedController(id) && SendToController(id, last_text_) != 0) {
-      ProtectUnsentText(id);
-      ReportTextError(last_text_.size(), 0);
+    if (owner_.IsAuthorizedController(id)) {
+      const int rc = SendToController(id, last_text_);
+#if defined(__linux__) && !defined(__OHOS__)
+      if (Clipboard::UseWaylandClipboard()) {
+        LOG_INFO("Wayland clipboard send to controller {}: bytes={} rc={}", id, last_text_.size(), rc);
+      }
+#endif
+      if (rc != 0) {
+        ProtectUnsentText(id);
+        ReportTextError(last_text_.size(), 0);
+      }
     }
   }
 }
@@ -1004,6 +1037,12 @@ void ClipboardController::SendPendingViewerText() {
     }
     const bool expired = !first && now > retry + std::chrono::milliseconds(200);
     const auto result = expired ? SendResult::Failed : SendToViewer(*session, last_text_);
+#if defined(__linux__) && !defined(__OHOS__)
+    if (Clipboard::UseWaylandClipboard()) {
+      LOG_INFO("Wayland clipboard send to viewer {}: bytes={} result={}",
+               session->remote_id_, last_text_.size(), static_cast<int>(result));
+    }
+#endif
     if (result == SendResult::Sent) {
       pending_text_devices_.erase(pending);
     } else if (first && result == SendResult::Failed) {

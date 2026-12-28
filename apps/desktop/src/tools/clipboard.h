@@ -45,6 +45,7 @@ class Clipboard {
   static bool UseWaylandClipboard();
   static std::optional<std::string> TryGetWaylandText();
   static bool TrySetWaylandText(const std::string& text);
+  static void SetWaylandChangeCallback(std::function<void()> callback);
 #endif
 
   static bool SetText(const std::string& text);

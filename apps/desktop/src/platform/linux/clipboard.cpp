@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <poll.h>
@@ -164,6 +165,21 @@ bool Clipboard::HasText() {
 }
 
 std::optional<std::vector<std::string>> Clipboard::GetFiles() {
+  if (WaylandClipboard().Enabled()) {
+    std::string types;
+    if (!ListWaylandMimeTypes(&types)) return std::vector<std::string>{};
+    for (const char* type : {"x-special/gnome-copied-files", "text/uri-list"}) {
+      if (!HasWaylandMimeType(types, type)) continue;
+      std::string data;
+      if (!RunWlPaste(type, &data) || data.size() > 1024 * 1024) {
+        return std::vector<std::string>{};
+      }
+      auto paths = clipboard_uri::Decode(data);
+      if (paths.empty()) return std::nullopt;
+      return paths;
+    }
+    return std::vector<std::string>{};
+  }
   for (const char* type : {"x-special/gnome-copied-files", "text/uri-list"}) {
     if (!SDL_HasClipboardData(type)) continue;
     size_t size = 0;
@@ -210,7 +226,7 @@ bool DetectWaylandClipboard() {
   return CommandInPath("wl-paste") && CommandInPath("wl-copy");
 }
 
-bool RunWlPaste(const char* mime_type, std::string* out, int timeout_ms = 500) {
+bool RunWlPasteArgs(char* const argv[], std::string* out, int timeout_ms = 500) {
   if (!out) return false;
   out->clear();
   int pipefd[2];
@@ -232,16 +248,7 @@ bool RunWlPaste(const char* mime_type, std::string* out, int timeout_ms = 500) {
     ::dup2(pipefd[1], STDOUT_FILENO);
     ::close(pipefd[0]);
     ::close(pipefd[1]);
-    if (mime_type && *mime_type) {
-      char* const argv[] = {
-          const_cast<char*>("wl-paste"), const_cast<char*>("--no-newline"),
-          const_cast<char*>("--type"), const_cast<char*>(mime_type), nullptr};
-      ::execvp("wl-paste", argv);
-    } else {
-      char* const argv[] = {const_cast<char*>("wl-paste"),
-                            const_cast<char*>("--no-newline"), nullptr};
-      ::execvp("wl-paste", argv);
-    }
+    ::execvp("wl-paste", argv);
     ::_exit(127);
   }
 
@@ -303,6 +310,37 @@ bool RunWlPaste(const char* mime_type, std::string* out, int timeout_ms = 500) {
   return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
+bool RunWlPaste(const char* mime_type, std::string* out, int timeout_ms = 500) {
+  if (mime_type && *mime_type) {
+    char* const argv[] = {
+        const_cast<char*>("wl-paste"), const_cast<char*>("--no-newline"),
+        const_cast<char*>("--type"), const_cast<char*>(mime_type), nullptr};
+    return RunWlPasteArgs(argv, out, timeout_ms);
+  }
+  char* const argv[] = {const_cast<char*>("wl-paste"),
+                        const_cast<char*>("--no-newline"), nullptr};
+  return RunWlPasteArgs(argv, out, timeout_ms);
+}
+
+bool ListWaylandMimeTypes(std::string* out, int timeout_ms = 300) {
+  char* const argv[] = {const_cast<char*>("wl-paste"),
+                        const_cast<char*>("--list-types"), nullptr};
+  return RunWlPasteArgs(argv, out, timeout_ms);
+}
+
+bool HasWaylandMimeType(std::string_view types, std::string_view target) {
+  size_t pos = 0;
+  while (pos < types.size()) {
+    size_t end = types.find('\n', pos);
+    if (end == std::string_view::npos) end = types.size();
+    std::string_view line = types.substr(pos, end - pos);
+    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+    if (line == target) return true;
+    pos = end + 1;
+  }
+  return false;
+}
+
 class WaylandClipboardState {
  public:
   WaylandClipboardState() {
@@ -317,6 +355,11 @@ class WaylandClipboardState {
   bool Enabled() const { return enabled_; }
 
   uint64_t Count() const { return sequence_.load(std::memory_order_acquire); }
+
+  void SetChangeCallback(std::function<void()> callback) {
+    std::lock_guard lock(callback_mutex_);
+    change_callback_ = std::move(callback);
+  }
 
   std::optional<std::string> GetText() {
     if (!enabled_) return std::nullopt;
@@ -381,7 +424,9 @@ class WaylandClipboardState {
     int status = 0;
     while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
     }
-    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    const bool ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    LOG_INFO("Wayland clipboard write: bytes={} ok={}", text.size(), ok);
+    return ok;
   }
 
  private:
@@ -443,7 +488,13 @@ class WaylandClipboardState {
         }
         if (is_self_echo) continue;
 
-        sequence_.fetch_add(1, std::memory_order_acq_rel);
+        const uint64_t seq =
+            sequence_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        LOG_INFO("Wayland clipboard change detected: seq={}", seq);
+        {
+          std::lock_guard lock(callback_mutex_);
+          if (change_callback_) change_callback_();
+        }
         if (platform::ClipboardMonitoring()) {
           platform::HandleClipboardChange();
         }
@@ -477,6 +528,8 @@ class WaylandClipboardState {
   std::mutex self_write_mutex_;
   std::string last_self_written_text_;
   std::chrono::steady_clock::time_point self_write_deadline_{};
+  std::mutex callback_mutex_;
+  std::function<void()> change_callback_;
 };
 
 WaylandClipboardState& WaylandClipboard() {
@@ -540,6 +593,10 @@ bool Clipboard::TrySetWaylandText(const std::string& text) {
   return WaylandClipboard().SetText(text);
 }
 
+void Clipboard::SetWaylandChangeCallback(std::function<void()> callback) {
+  WaylandClipboard().SetChangeCallback(std::move(callback));
+}
+
 uint64_t Clipboard::ChangeCount() {
   if (WaylandClipboard().Enabled()) {
     return WaylandClipboard().Count();
@@ -550,6 +607,19 @@ uint64_t Clipboard::ChangeCount() {
 }
 
 std::optional<ClipboardImage> Clipboard::GetImage(uint64_t&, const std::vector<std::string>& files) {
+  if (WaylandClipboard().Enabled()) {
+    if (!files.empty()) return ClipboardImage{};
+    std::string types;
+    if (!ListWaylandMimeTypes(&types)) return ClipboardImage{};
+    if (!HasWaylandMimeType(types, "image/png") ||
+        HasWaylandMimeType(types, "text/plain;charset=utf-8") ||
+        HasWaylandMimeType(types, "text/plain")) {
+      return ClipboardImage{};
+    }
+    std::string png;
+    if (!RunWlPaste("image/png", &png) || png.empty()) return std::nullopt;
+    return ClipboardImage::FromPng(png.data(), png.size());
+  }
   if (!files.empty() || !SDL_HasClipboardData("image/png") || SDL_HasClipboardText())
     return ClipboardImage{};
   size_t size = 0;
