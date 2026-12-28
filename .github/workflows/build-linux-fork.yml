@@ -1,0 +1,84 @@
+name: Build Linux amd64 (Fork)
+
+on:
+  push:
+    branches:
+      - feat/wayland-fixes
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Package version string"
+        required: false
+        default: "1.7.14-1-waylandfix"
+
+permissions:
+  contents: read
+
+env:
+  XMAKE_MIN_VERSION: "3.1.1"
+  CUDA_PATH: /usr/local/cuda
+  XMAKE_GLOBALDIR: /data
+
+jobs:
+  build-linux-amd64:
+    name: Build Linux (amd64)
+    runs-on: ubuntu-24.04
+    container:
+      image: crossdesk/ubuntu20.04:buildenv-cuda12.6.3-gcc10-cmake3.31.6-pipewire0.3.48-xmake3.0.9-rust1.92.0@sha256:5d794eb76a0c7e9a3037a31fcafb52edf80b7f011aab8d72610dc5a7da458fe9
+      options: --user root
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Ensure minimum Xmake version
+        uses: ./.github/actions/ensure-xmake
+        with:
+          minimum-version: ${{ env.XMAKE_MIN_VERSION }}
+          cache-key: fork-linux-amd64
+
+      - name: Ensure Linux desktop build dependencies
+        shell: bash
+        run: |
+          desktop_modules=(dbus-1 'libsystemd >= 245' fribidi libdrm fuse fuse3 wayland-client xkbcommon atspi-2)
+          if ! pkg-config --exists "${desktop_modules[@]}"; then
+            apt-get update
+            apt-get install -y --no-install-recommends \
+              libdbus-1-dev libsystemd-dev libfribidi-dev libdrm-dev libfuse-dev libfuse3-dev \
+              libwayland-dev libxkbcommon-dev libatspi2.0-dev
+            rm -rf /var/lib/apt/lists/*
+          fi
+          if [[ ! -f /opt/crossdesk-pipewire-sdk/include/pipewire-0.3/pipewire/pipewire.h ||
+                ! -f /opt/crossdesk-pipewire-sdk/include/spa-0.2/spa/param/video/format-utils.h ]]; then
+            install-crossdesk-pipewire-sdk
+          fi
+
+      - name: Configure Linux build
+        shell: bash
+        env:
+          PKG_VERSION: ${{ inputs.version || '1.7.14-1-waylandfix' }}
+        run: |
+          xmake f -v --CROSSDESK_VERSION="${PKG_VERSION}" --USE_CUDA=true --USE_WAYLAND=true \
+            --cc=gcc-10 --cxx=g++-10 --root -y
+
+      - name: Build CrossDesk
+        shell: bash
+        run: xmake b -vy --root crossdesk
+
+      - name: Package deb
+        shell: bash
+        env:
+          PKG_VERSION: ${{ inputs.version || '1.7.14-1-waylandfix' }}
+        run: |
+          chmod +x ./apps/desktop/scripts/linux/pkg_amd64.sh
+          ./apps/desktop/scripts/linux/pkg_amd64.sh "${PKG_VERSION}"
+          ls -lh *.deb
+
+      - name: Upload deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: crossdesk-linux-amd64-${{ inputs.version || '1.7.14-1-waylandfix' }}
+          path: crossdesk-linux-amd64-*.deb
+          if-no-files-found: error
