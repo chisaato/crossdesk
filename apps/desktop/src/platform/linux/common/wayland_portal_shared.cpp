@@ -3,13 +3,17 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
+#include <sys/stat.h>
 
 #if defined(CROSSDESK_HAS_WAYLAND_CAPTURER) && CROSSDESK_HAS_WAYLAND_CAPTURER
 #include <dbus/dbus.h>
 #endif
 
+#include "platform/path_backend.h"
 #include "rd_log.h"
 
 namespace crossdesk {
@@ -287,6 +291,107 @@ uint32_t WaylandPointerDeviceTypes(DBusConnection* connection) {
   return 2u | (AvailableWaylandDeviceTypes(connection).value_or(0) & 4u);
 }
 
+uint32_t WaylandRemoteDesktopDeviceTypes(DBusConnection* connection) {
+  // Request keyboard + pointer (+ touch if supported) in a single RemoteDesktop
+  // session so screen capture, mouse, and keyboard share one consent & token.
+  const auto available = AvailableWaylandDeviceTypes(connection);
+  if (!available) return 1u | 2u;
+  return (*available & (1u | 2u | 4u)) | 2u;
+}
+
+uint32_t WaylandRemoteDesktopPortalVersion(DBusConnection* connection) {
+#if defined(CROSSDESK_HAS_WAYLAND_CAPTURER) && CROSSDESK_HAS_WAYLAND_CAPTURER
+  if (!connection) return 0;
+  auto* request = dbus_message_new_method_call(
+      kPortalBusName, "/org/freedesktop/portal/desktop",
+      "org.freedesktop.DBus.Properties", "Get");
+  if (!request) return 0;
+  const char* interface = "org.freedesktop.portal.RemoteDesktop";
+  const char* name = "version";
+  dbus_message_append_args(request, DBUS_TYPE_STRING, &interface,
+                           DBUS_TYPE_STRING, &name, DBUS_TYPE_INVALID);
+  auto* reply = dbus_connection_send_with_reply_and_block(connection, request,
+                                                          1000, nullptr);
+  dbus_message_unref(request);
+  uint32_t version = 0;
+  if (reply) {
+    DBusMessageIter iter{}, value{};
+    if (dbus_message_iter_init(reply, &iter) &&
+        dbus_message_iter_get_arg_type(&iter) == DBUS_TYPE_VARIANT) {
+      dbus_message_iter_recurse(&iter, &value);
+      if (dbus_message_iter_get_arg_type(&value) == DBUS_TYPE_UINT32) {
+        dbus_message_iter_get_basic(&value, &version);
+      }
+    }
+    dbus_message_unref(reply);
+  }
+  return version;
+#else
+  (void)connection;
+  return 0;
+#endif
+}
+
+namespace {
+
+std::filesystem::path RestoreTokenFilePath() {
+  const auto dir = platform::GetConfigPath("CrossDesk");
+  if (dir.empty()) return {};
+  return dir / "wayland_portal_restore_token";
+}
+
+}  // namespace
+
+std::string LoadWaylandPortalRestoreToken() {
+  const auto path = RestoreTokenFilePath();
+  if (path.empty()) return {};
+  std::ifstream in(path);
+  if (!in.is_open()) return {};
+  std::string token;
+  std::getline(in, token);
+  while (!token.empty() &&
+         (token.back() == '\r' || token.back() == '\n' || token.back() == ' ')) {
+    token.pop_back();
+  }
+  return token;
+}
+
+void SaveWaylandPortalRestoreToken(const std::string& token) {
+  if (token.empty()) return;
+  const auto path = RestoreTokenFilePath();
+  if (path.empty()) return;
+  std::error_code ec;
+  std::filesystem::create_directories(path.parent_path(), ec);
+  if (ec) {
+    LOG_WARN("Failed to create config dir for Wayland restore token: {}",
+             ec.message());
+    return;
+  }
+  auto tmp = path;
+  tmp += ".tmp";
+  {
+    std::ofstream out(tmp, std::ios::trunc);
+    if (!out.is_open()) {
+      LOG_WARN("Failed to write Wayland portal restore token");
+      return;
+    }
+    out << token << '\n';
+  }
+  ::chmod(tmp.c_str(), 0600);
+  std::filesystem::rename(tmp, path, ec);
+  if (ec) {
+    LOG_WARN("Failed to save Wayland portal restore token: {}", ec.message());
+    std::filesystem::remove(tmp, ec);
+  }
+}
+
+void ClearWaylandPortalRestoreToken() {
+  const auto path = RestoreTokenFilePath();
+  if (path.empty()) return;
+  std::error_code ec;
+  std::filesystem::remove(path, ec);
+}
+
 WaylandPortalStream SharedWaylandStream(uint32_t id) {
   std::lock_guard lock(SharedSessionMutex());
   const auto& stream = SharedSessionInfo().stream;
@@ -329,7 +434,8 @@ bool PublishSharedWaylandPortalSession(
 }
 
 bool AcquireSharedWaylandPortalSession(bool require_pointer,
-                                       SharedWaylandPortalSessionInfo* out) {
+                                       SharedWaylandPortalSessionInfo* out,
+                                       bool require_keyboard) {
   if (!out) {
     return false;
   }
@@ -341,6 +447,9 @@ bool AcquireSharedWaylandPortalSession(bool require_pointer,
 
   const auto& info = SharedSessionInfo();
   if (require_pointer && !info.pointer_granted) {
+    return false;
+  }
+  if (require_keyboard && !info.keyboard_granted) {
     return false;
   }
 

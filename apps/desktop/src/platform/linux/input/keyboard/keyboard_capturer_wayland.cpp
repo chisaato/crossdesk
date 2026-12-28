@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstring>
 #include <map>
+#include <thread>
 
 #if defined(CROSSDESK_HAS_WAYLAND_CAPTURER) && CROSSDESK_HAS_WAYLAND_CAPTURER
 #include <X11/Xlib.h>
@@ -374,6 +375,33 @@ bool PlatformKeyboardCapturer::InitWaylandPortal() {
 #if defined(CROSSDESK_HAS_WAYLAND_CAPTURER) && CROSSDESK_HAS_WAYLAND_CAPTURER
   CleanupWaylandPortal();
 
+  auto attach_shared_session =
+      [this](const SharedWaylandPortalSessionInfo& shared_session) {
+        dbus_connection_ = shared_session.connection;
+        wayland_session_handle_ = shared_session.session_handle;
+        using_shared_wayland_session_ = true;
+        LOG_INFO("Keyboard capturer attached to shared Wayland portal session");
+        return true;
+      };
+
+  SharedWaylandPortalSessionInfo shared_session;
+  if (AcquireSharedWaylandPortalSession(false, &shared_session, true)) {
+    return attach_shared_session(shared_session);
+  }
+
+  const auto wait_deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(800);
+  while (std::chrono::steady_clock::now() < wait_deadline) {
+    if (AcquireSharedWaylandPortalSession(false, &shared_session, true)) {
+      return attach_shared_session(shared_session);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+
+  if (AcquireSharedWaylandPortalSession(false, &shared_session, true)) {
+    return attach_shared_session(shared_session);
+  }
+
   DBusError error;
   dbus_error_init(&error);
 
@@ -566,7 +594,18 @@ bool PlatformKeyboardCapturer::InitWaylandPortal() {
 
 void PlatformKeyboardCapturer::CleanupWaylandPortal() {
 #if defined(CROSSDESK_HAS_WAYLAND_CAPTURER) && CROSSDESK_HAS_WAYLAND_CAPTURER
-  if (dbus_connection_) {
+  if (using_shared_wayland_session_) {
+    DBusConnection* close_connection = nullptr;
+    std::string close_session_handle;
+    ReleaseSharedWaylandPortalSession(&close_connection, &close_session_handle);
+    if (close_connection) {
+      CloseWaylandPortalSessionAndConnection(close_connection,
+                                             close_session_handle,
+                                             "RemoteDesktop.Session.Close");
+    }
+    dbus_connection_ = nullptr;
+    using_shared_wayland_session_ = false;
+  } else if (dbus_connection_) {
     CloseWaylandPortalSessionAndConnection(dbus_connection_,
                                            wayland_session_handle_,
                                            "RemoteDesktop.Session.Close");

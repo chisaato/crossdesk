@@ -126,6 +126,8 @@ class ScreenCapturerWayland : public ScreenCapturer {
   bool pipewire_thread_loop_started_ = false;
   bool pointer_granted_ = false;
   bool touch_granted_ = false;
+  bool keyboard_granted_ = false;
+  bool used_restore_token_ = false;
   bool shared_session_registered_ = false;
   bool cursor_metadata_enabled_ = false;
   bool cursor_metadata_seen_ = false;

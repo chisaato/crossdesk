@@ -37,7 +37,9 @@ constexpr uint32_t kScreenCastSourceMonitor = 1u;
 constexpr uint32_t kCursorModeHidden = 1u;
 constexpr uint32_t kCursorModeEmbedded = 2u;
 constexpr uint32_t kCursorModeMetadata = 4u;
+constexpr uint32_t kRemoteDesktopDeviceKeyboard = 1u;
 constexpr uint32_t kRemoteDesktopDevicePointer = 2u;
+constexpr uint32_t kRemoteDesktopPersistUntilRevoked = 2u;
 
 std::string MakeToken(const char* prefix) {
   const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
@@ -612,6 +614,15 @@ bool ScreenCapturerWayland::SelectPortalDevices() {
     return false;
   }
 
+  const uint32_t portal_version =
+      WaylandRemoteDesktopPortalVersion(dbus_connection_);
+  const std::string restore_token =
+      portal_version >= 2 ? LoadWaylandPortalRestoreToken() : std::string{};
+  used_restore_token_ = !restore_token.empty();
+  if (used_restore_token_) {
+    LOG_INFO("Reusing saved Wayland portal restore token");
+  }
+
   const char* session_handle = session_handle_.c_str();
   return SendPortalRequestAndHandleResponse(
       dbus_connection_, kPortalRemoteDesktopInterface, "SelectDevices",
@@ -624,7 +635,15 @@ bool ScreenCapturerWayland::SelectPortalDevices() {
                                        &session_handle);
         dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "{sv}",
                                          &options);
-        AppendDictEntryUint32(&options, "types", WaylandPointerDeviceTypes(dbus_connection_));
+        AppendDictEntryUint32(&options, "types",
+                              WaylandRemoteDesktopDeviceTypes(dbus_connection_));
+        if (portal_version >= 2) {
+          AppendDictEntryUint32(&options, "persist_mode",
+                                kRemoteDesktopPersistUntilRevoked);
+          if (!restore_token.empty()) {
+            AppendDictEntryString(&options, "restore_token", restore_token);
+          }
+        }
         AppendDictEntryString(&options, "handle_token",
                               MakeToken("crossdesk_req"));
         dbus_message_iter_close_container(&iter, &options);
@@ -649,6 +668,8 @@ bool ScreenCapturerWayland::StartPortalSession() {
   const char* session_handle = session_handle_.c_str();
   const char* parent_window = "";
   pointer_granted_ = false;
+  keyboard_granted_ = false;
+  std::string new_restore_token;
   WaylandPortalStream portal_stream;
   const bool ok = SendPortalRequestAndHandleResponse(
       dbus_connection_, kPortalRemoteDesktopInterface, "Start", "Start",
@@ -694,6 +715,8 @@ bool ScreenCapturerWayland::StartPortalSession() {
                     granted_devices_int >= 0) {
                   granted_devices = static_cast<uint32_t>(granted_devices_int);
                 }
+              } else if (strcmp(key, "restore_token") == 0) {
+                ReadPathLikeVariant(&variant, &new_restore_token);
               } else if (strcmp(key, "streams") == 0) {
                 portal_stream = ReadWaylandPortalStream(
                     dbus_connection_, session_handle_, &variant);
@@ -709,10 +732,21 @@ bool ScreenCapturerWayland::StartPortalSession() {
         }
         touch_granted_ = (granted_devices & 4u) != 0;
         pointer_granted_ = (granted_devices & kRemoteDesktopDevicePointer) != 0;
+        keyboard_granted_ =
+            (granted_devices & kRemoteDesktopDeviceKeyboard) != 0;
         return true;
       });
   if (!ok) {
+    if (used_restore_token_) {
+      ClearWaylandPortalRestoreToken();
+      used_restore_token_ = false;
+    }
     return false;
+  }
+
+  if (!new_restore_token.empty()) {
+    SaveWaylandPortalRestoreToken(new_restore_token);
+    LOG_INFO("Saved Wayland portal restore token");
   }
 
   if (pipewire_node_id_ == 0) {
@@ -727,7 +761,7 @@ bool ScreenCapturerWayland::StartPortalSession() {
   shared_session_registered_ =
       PublishSharedWaylandPortalSession(SharedWaylandPortalSessionInfo{
           dbus_connection_, session_handle_, portal_stream, pointer_granted_,
-          touch_granted_});
+          touch_granted_, keyboard_granted_});
   if (!shared_session_registered_) {
     LOG_WARN("Failed to publish shared Wayland portal session");
   }
@@ -831,6 +865,9 @@ void ScreenCapturerWayland::ClosePortalSession() {
       logical_width_ > 0 ? logical_width_ : kFallbackWidth,
       logical_height_ > 0 ? logical_height_ : kFallbackHeight);
   pointer_granted_ = false;
+  touch_granted_ = false;
+  keyboard_granted_ = false;
+  used_restore_token_ = false;
 }
 
 }  // namespace crossdesk

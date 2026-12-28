@@ -30,6 +30,7 @@ struct SharedWaylandPortalSessionInfo {
   WaylandPortalStream stream;
   bool pointer_granted = false;
   bool touch_granted = false;
+  bool keyboard_granted = false;
 };
 
 #if defined(CROSSDESK_HAS_WAYLAND_CAPTURER) && CROSSDESK_HAS_WAYLAND_CAPTURER
@@ -54,12 +55,18 @@ class WaylandPortalClosedWatch {
 
 std::optional<uint32_t> AvailableWaylandDeviceTypes(DBusConnection* connection);
 uint32_t WaylandPointerDeviceTypes(DBusConnection* connection);
+uint32_t WaylandRemoteDesktopDeviceTypes(DBusConnection* connection);
+uint32_t WaylandRemoteDesktopPortalVersion(DBusConnection* connection);
+std::string LoadWaylandPortalRestoreToken();
+void SaveWaylandPortalRestoreToken(const std::string& token);
+void ClearWaylandPortalRestoreToken();
 WaylandPortalStream SharedWaylandStream(uint32_t id);
 void UpdateSharedWaylandScale(uint32_t id, int width, int height, double scale);
 bool PublishSharedWaylandPortalSession(
     const SharedWaylandPortalSessionInfo& info);
 bool AcquireSharedWaylandPortalSession(bool require_pointer,
-                                       SharedWaylandPortalSessionInfo* out);
+                                       SharedWaylandPortalSessionInfo* out,
+                                       bool require_keyboard = false);
 bool ReleaseSharedWaylandPortalSession(DBusConnection** connection_out,
                                        std::string* session_handle_out);
 void CloseWaylandPortalSessionAndConnection(DBusConnection* connection,

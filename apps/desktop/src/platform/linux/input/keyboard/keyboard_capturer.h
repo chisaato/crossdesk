@@ -113,6 +113,7 @@ class PlatformKeyboardCapturer final : public KeyboardCapturer {
   mutable bool wayland_text_available_ = false;
   bool wayland_portal_unavailable_ = false;
   bool wayland_init_attempted_ = false;
+  bool using_shared_wayland_session_ = false;
   DBusConnection* dbus_connection_ = nullptr;
   std::string wayland_session_handle_;
 };
