@@ -164,35 +164,7 @@ bool Clipboard::HasText() {
   return owner != None;
 }
 
-std::optional<std::vector<std::string>> Clipboard::GetFiles() {
-  if (WaylandClipboard().Enabled()) {
-    std::string types;
-    if (!ListWaylandMimeTypes(&types)) return std::vector<std::string>{};
-    for (const char* type : {"x-special/gnome-copied-files", "text/uri-list"}) {
-      if (!HasWaylandMimeType(types, type)) continue;
-      std::string data;
-      if (!RunWlPaste(type, &data) || data.size() > 1024 * 1024) {
-        return std::vector<std::string>{};
-      }
-      auto paths = clipboard_uri::Decode(data);
-      if (paths.empty()) return std::nullopt;
-      return paths;
-    }
-    return std::vector<std::string>{};
-  }
-  for (const char* type : {"x-special/gnome-copied-files", "text/uri-list"}) {
-    if (!SDL_HasClipboardData(type)) continue;
-    size_t size = 0;
-    void* data = SDL_GetClipboardData(type, &size);
-    std::vector<std::string> paths;
-    if (data && size <= 1024 * 1024)
-      paths = clipboard_uri::Decode(std::string_view(static_cast<const char*>(data), size));
-    SDL_free(data);
-    if (paths.empty()) return std::nullopt;
-    return paths;
-  }
-  return std::vector<std::string>{};
-}
+
 
 namespace {
 
@@ -604,6 +576,36 @@ uint64_t Clipboard::ChangeCount() {
   // The controller initializes this on the UI thread before enabling callbacks.
   static SelectionChanges changes;
   return changes.Count();
+}
+
+std::optional<std::vector<std::string>> Clipboard::GetFiles() {
+  if (WaylandClipboard().Enabled()) {
+    std::string types;
+    if (!ListWaylandMimeTypes(&types)) return std::vector<std::string>{};
+    for (const char* type : {"x-special/gnome-copied-files", "text/uri-list"}) {
+      if (!HasWaylandMimeType(types, type)) continue;
+      std::string data;
+      if (!RunWlPaste(type, &data) || data.size() > 1024 * 1024) {
+        return std::vector<std::string>{};
+      }
+      auto paths = clipboard_uri::Decode(data);
+      if (paths.empty()) return std::nullopt;
+      return paths;
+    }
+    return std::vector<std::string>{};
+  }
+  for (const char* type : {"x-special/gnome-copied-files", "text/uri-list"}) {
+    if (!SDL_HasClipboardData(type)) continue;
+    size_t size = 0;
+    void* data = SDL_GetClipboardData(type, &size);
+    std::vector<std::string> paths;
+    if (data && size <= 1024 * 1024)
+      paths = clipboard_uri::Decode(std::string_view(static_cast<const char*>(data), size));
+    SDL_free(data);
+    if (paths.empty()) return std::nullopt;
+    return paths;
+  }
+  return std::vector<std::string>{};
 }
 
 std::optional<ClipboardImage> Clipboard::GetImage(uint64_t&, const std::vector<std::string>& files) {
