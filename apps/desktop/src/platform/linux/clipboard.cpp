@@ -6,12 +6,22 @@
 #include <SDL3/SDL_clipboard.h>
 #include <SDL3/SDL_video.h>
 
+#include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <climits>
+#include <csignal>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
 #include <memory>
 #include <mutex>
+#include <poll.h>
 #include <string>
+#include <string_view>
+#include <sys/wait.h>
 #include <thread>
+#include <unistd.h>
 
 #include "platform/clipboard_backend.h"
 #include "rd_log.h"
@@ -170,6 +180,310 @@ std::optional<std::vector<std::string>> Clipboard::GetFiles() {
 
 namespace {
 
+constexpr size_t kMaxWaylandClipboardBytes = 4 * 1024 * 1024;
+
+bool CommandInPath(const char* name) {
+  const char* path_env = std::getenv("PATH");
+  if (!path_env || !*path_env) return false;
+  std::string_view paths(path_env);
+  size_t pos = 0;
+  while (pos <= paths.size()) {
+    const size_t next = paths.find(':', pos);
+    const std::string_view dir =
+        next == std::string_view::npos ? paths.substr(pos)
+                                       : paths.substr(pos, next - pos);
+    if (!dir.empty()) {
+      std::string full(dir);
+      if (full.back() != '/') full.push_back('/');
+      full += name;
+      if (::access(full.c_str(), X_OK) == 0) return true;
+    }
+    if (next == std::string_view::npos) break;
+    pos = next + 1;
+  }
+  return false;
+}
+
+bool DetectWaylandClipboard() {
+  const char* wayland_display = std::getenv("WAYLAND_DISPLAY");
+  if (!wayland_display || !*wayland_display) return false;
+  return CommandInPath("wl-paste") && CommandInPath("wl-copy");
+}
+
+bool RunWlPaste(const char* mime_type, std::string* out, int timeout_ms = 500) {
+  if (!out) return false;
+  out->clear();
+  int pipefd[2];
+  if (::pipe2(pipefd, O_CLOEXEC) != 0) return false;
+
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    ::close(pipefd[0]);
+    ::close(pipefd[1]);
+    return false;
+  }
+  if (pid == 0) {
+    const int devnull = ::open("/dev/null", O_RDWR);
+    if (devnull >= 0) {
+      ::dup2(devnull, STDIN_FILENO);
+      ::dup2(devnull, STDERR_FILENO);
+      ::close(devnull);
+    }
+    ::dup2(pipefd[1], STDOUT_FILENO);
+    ::close(pipefd[0]);
+    ::close(pipefd[1]);
+    if (mime_type && *mime_type) {
+      char* const argv[] = {
+          const_cast<char*>("wl-paste"), const_cast<char*>("--no-newline"),
+          const_cast<char*>("--type"), const_cast<char*>(mime_type), nullptr};
+      ::execvp("wl-paste", argv);
+    } else {
+      char* const argv[] = {const_cast<char*>("wl-paste"),
+                            const_cast<char*>("--no-newline"), nullptr};
+      ::execvp("wl-paste", argv);
+    }
+    ::_exit(127);
+  }
+
+  ::close(pipefd[1]);
+  const int flags = ::fcntl(pipefd[0], F_GETFL, 0);
+  if (flags >= 0) ::fcntl(pipefd[0], F_SETFL, flags | O_NONBLOCK);
+
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  char buf[8192];
+  bool timed_out = false;
+  while (true) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+      timed_out = true;
+      break;
+    }
+    const int remaining = static_cast<int>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+            .count());
+    struct pollfd pfd {
+      pipefd[0], POLLIN, 0
+    };
+    const int rc = ::poll(&pfd, 1, remaining > 0 ? remaining : 1);
+    if (rc < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (rc == 0) {
+      timed_out = true;
+      break;
+    }
+    const ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
+    if (n > 0) {
+      if (out->size() + static_cast<size_t>(n) <= kMaxWaylandClipboardBytes) {
+        out->append(buf, static_cast<size_t>(n));
+      } else {
+        out->append(buf, kMaxWaylandClipboardBytes - out->size());
+        break;
+      }
+    } else if (n == 0) {
+      break;
+    } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+      break;
+    }
+  }
+  ::close(pipefd[0]);
+
+  if (timed_out) {
+    ::kill(pid, SIGKILL);
+  }
+  int status = 0;
+  while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+  }
+  if (timed_out) {
+    out->clear();
+    return false;
+  }
+  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+class WaylandClipboardState {
+ public:
+  WaylandClipboardState() {
+    if (!DetectWaylandClipboard()) return;
+    enabled_ = true;
+    StartWatcher();
+    LOG_INFO("Wayland clipboard backend enabled (wl-clipboard data-control)");
+  }
+
+  ~WaylandClipboardState() { StopWatcher(); }
+
+  bool Enabled() const { return enabled_; }
+
+  uint64_t Count() const { return sequence_.load(std::memory_order_acquire); }
+
+  std::optional<std::string> GetText() {
+    if (!enabled_) return std::nullopt;
+    std::string text;
+    if (RunWlPaste("text/plain;charset=utf-8", &text)) return text;
+    if (RunWlPaste("text/plain", &text)) return text;
+    // Empty clipboard or non-text payload (e.g., image/files).
+    return std::string{};
+  }
+
+  bool SetText(const std::string& text) {
+    if (!enabled_) return false;
+    {
+      std::lock_guard lock(self_write_mutex_);
+      last_self_written_text_ = text;
+      self_write_deadline_ =
+          std::chrono::steady_clock::now() + std::chrono::milliseconds(400);
+    }
+
+    int pipefd[2];
+    if (::pipe2(pipefd, O_CLOEXEC) != 0) return false;
+
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+      ::close(pipefd[0]);
+      ::close(pipefd[1]);
+      return false;
+    }
+    if (pid == 0) {
+      ::dup2(pipefd[0], STDIN_FILENO);
+      ::close(pipefd[0]);
+      ::close(pipefd[1]);
+      const int devnull = ::open("/dev/null", O_RDWR);
+      if (devnull >= 0) {
+        ::dup2(devnull, STDOUT_FILENO);
+        ::dup2(devnull, STDERR_FILENO);
+        ::close(devnull);
+      }
+      char* const argv[] = {const_cast<char*>("wl-copy"),
+                            const_cast<char*>("--type"),
+                            const_cast<char*>("text/plain;charset=utf-8"),
+                            nullptr};
+      ::execvp("wl-copy", argv);
+      ::_exit(127);
+    }
+
+    ::close(pipefd[0]);
+    size_t written = 0;
+    while (written < text.size()) {
+      const ssize_t n =
+          ::write(pipefd[1], text.data() + written, text.size() - written);
+      if (n > 0) {
+        written += static_cast<size_t>(n);
+      } else if (n < 0 && errno == EINTR) {
+        continue;
+      } else {
+        break;
+      }
+    }
+    ::close(pipefd[1]);
+
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+  }
+
+ private:
+  void StartWatcher() {
+    int pipefd[2];
+    if (::pipe2(pipefd, O_CLOEXEC) != 0) return;
+
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+      ::close(pipefd[0]);
+      ::close(pipefd[1]);
+      return;
+    }
+    if (pid == 0) {
+      const int devnull = ::open("/dev/null", O_RDWR);
+      if (devnull >= 0) {
+        ::dup2(devnull, STDIN_FILENO);
+        ::dup2(devnull, STDERR_FILENO);
+        ::close(devnull);
+      }
+      ::dup2(pipefd[1], STDOUT_FILENO);
+      ::close(pipefd[0]);
+      ::close(pipefd[1]);
+      char* const argv[] = {const_cast<char*>("wl-paste"),
+                            const_cast<char*>("--watch"),
+                            const_cast<char*>("printf"),
+                            const_cast<char*>("x\n"), nullptr};
+      ::execvp("wl-paste", argv);
+      ::_exit(127);
+    }
+
+    ::close(pipefd[1]);
+    watcher_pid_ = pid;
+    watcher_fd_ = pipefd[0];
+    watching_.store(true, std::memory_order_release);
+    watcher_thread_ = std::thread([this] {
+      char buf[64];
+      while (watching_.load(std::memory_order_acquire)) {
+        struct pollfd pfd {
+          watcher_fd_, POLLIN, 0
+        };
+        const int rc = ::poll(&pfd, 1, 200);
+        if (rc <= 0) continue;
+        const ssize_t n = ::read(watcher_fd_, buf, sizeof(buf));
+        if (n <= 0) break;
+
+        bool is_self_echo = false;
+        {
+          std::lock_guard lock(self_write_mutex_);
+          if (std::chrono::steady_clock::now() < self_write_deadline_) {
+            std::string current;
+            if ((RunWlPaste("text/plain;charset=utf-8", &current, 200) ||
+                 RunWlPaste("text/plain", &current, 200)) &&
+                current == last_self_written_text_) {
+              is_self_echo = true;
+              self_write_deadline_ = {};
+            }
+          }
+        }
+        if (is_self_echo) continue;
+
+        sequence_.fetch_add(1, std::memory_order_acq_rel);
+        if (platform::ClipboardMonitoring()) {
+          platform::HandleClipboardChange();
+        }
+      }
+    });
+  }
+
+  void StopWatcher() {
+    watching_.store(false, std::memory_order_release);
+    if (watcher_pid_ > 0) {
+      ::kill(watcher_pid_, SIGTERM);
+    }
+    if (watcher_fd_ >= 0) {
+      ::close(watcher_fd_);
+      watcher_fd_ = -1;
+    }
+    if (watcher_thread_.joinable()) watcher_thread_.join();
+    if (watcher_pid_ > 0) {
+      int status = 0;
+      ::waitpid(watcher_pid_, &status, 0);
+      watcher_pid_ = -1;
+    }
+  }
+
+  bool enabled_ = false;
+  std::atomic<uint64_t> sequence_{1};
+  std::atomic<bool> watching_{false};
+  pid_t watcher_pid_ = -1;
+  int watcher_fd_ = -1;
+  std::thread watcher_thread_;
+  std::mutex self_write_mutex_;
+  std::string last_self_written_text_;
+  std::chrono::steady_clock::time_point self_write_deadline_{};
+};
+
+WaylandClipboardState& WaylandClipboard() {
+  static WaylandClipboardState state;
+  return state;
+}
+
 // SDL can pump the selection event after a newer network packet or miss it
 // altogether. Keep an independent X11 connection for metadata only. Unlike
 // comparing owner window IDs, XFixes also sees a second copy by the same app.
@@ -214,7 +528,22 @@ class SelectionChanges {
 
 }  // namespace
 
+bool Clipboard::UseWaylandClipboard() {
+  return WaylandClipboard().Enabled();
+}
+
+std::optional<std::string> Clipboard::TryGetWaylandText() {
+  return WaylandClipboard().GetText();
+}
+
+bool Clipboard::TrySetWaylandText(const std::string& text) {
+  return WaylandClipboard().SetText(text);
+}
+
 uint64_t Clipboard::ChangeCount() {
+  if (WaylandClipboard().Enabled()) {
+    return WaylandClipboard().Count();
+  }
   // The controller initializes this on the UI thread before enabling callbacks.
   static SelectionChanges changes;
   return changes.Count();

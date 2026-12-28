@@ -549,6 +549,17 @@ void ClipboardController::ApplyPendingRemoteText() {
   if (!reads.empty()) {
 #if defined(_WIN32) || defined(__OHOS__)
     const auto text = Clipboard::TryGetText();
+#elif defined(__linux__)
+    const auto text = [&]() -> std::optional<std::string> {
+      if (Clipboard::UseWaylandClipboard()) {
+        return Clipboard::TryGetWaylandText();
+      }
+      char* value = SDL_GetClipboardText();
+      std::optional<std::string> result =
+          value ? std::optional<std::string>{value} : std::nullopt;
+      SDL_free(value);
+      return result;
+    }();
 #else
     char* value = SDL_GetClipboardText();
     const std::optional<std::string> text = value ? std::optional<std::string>{value} : std::nullopt;
@@ -622,16 +633,30 @@ bool ClipboardController::SetLocalTextWithoutSync(std::string text) {
   if (Clipboard::TrySetText(text, std::nullopt, &sequence) != Clipboard::TextWriteResult::Written)
     return false;
 #else
+#if defined(__linux__) && !defined(__OHOS__)
+  if (Clipboard::UseWaylandClipboard()) {
+    if (!Clipboard::TrySetWaylandText(text)) {
+      LOG_ERROR("Failed to write Wayland clipboard text via wl-copy");
+      return false;
+    }
+    sequence = LocalChangeCount();
+  } else {
+    if (!SDL_SetClipboardText(text.c_str())) {
+      LOG_ERROR("Failed to write clipboard text: {}", SDL_GetError());
+      return false;
+    }
+    // SDL may still have the XSetSelectionOwner request buffered. Flush its
+    // connection before sampling the sequence on the independent X11 display.
+    if (!sdl_clipboard_changes_.load()) SDL_PumpEvents();
+    sequence = LocalChangeCount();
+  }
+#else
   if (!SDL_SetClipboardText(text.c_str())) {
     LOG_ERROR("Failed to write clipboard text: {}", SDL_GetError());
     return false;
   }
-#if defined(__linux__) && !defined(__OHOS__)
-  // SDL may still have the XSetSelectionOwner request buffered. Flush its
-  // connection before sampling the sequence on the independent X11 display.
-  if (!sdl_clipboard_changes_.load()) SDL_PumpEvents();
-#endif
   sequence = LocalChangeCount();
+#endif
 #endif
   RecordLocalText(std::move(text), sequence);
   return true;
@@ -849,7 +874,16 @@ void ClipboardController::HandleLocalUpdate(LocalUpdate update) {
   }
   text = *clipboard_text;
 #else
+  std::optional<std::string> wayland_text;
   std::unique_ptr<char, decltype(&SDL_free)> clipboard_text(nullptr, SDL_free);
+#if defined(__linux__) && !defined(__OHOS__)
+  if (Clipboard::UseWaylandClipboard()) {
+    wayland_text = Clipboard::TryGetWaylandText();
+    if (wayland_text) {
+      text = *wayland_text;
+    }
+  } else
+#endif
   if (SDL_HasClipboardText()) {
     clipboard_text.reset(SDL_GetClipboardText());
     if (!clipboard_text) {
