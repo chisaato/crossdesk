@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -13,7 +14,6 @@
 #include <dbus/dbus.h>
 #endif
 
-#include "platform/path_backend.h"
 #include "rd_log.h"
 
 namespace crossdesk {
@@ -335,9 +335,15 @@ uint32_t WaylandRemoteDesktopPortalVersion(DBusConnection* connection) {
 namespace {
 
 std::filesystem::path RestoreTokenFilePath() {
-  const auto dir = platform::GetConfigPath("CrossDesk");
-  if (dir.empty()) return {};
-  return dir / "wayland_portal_restore_token";
+  std::filesystem::path base;
+  if (const char* xdg = std::getenv("XDG_CONFIG_HOME");
+      xdg && xdg[0] == '/') {
+    base = xdg;
+  } else if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
+    base = std::filesystem::path(home) / ".config";
+  }
+  if (base.empty()) return {};
+  return base / "CrossDesk" / "wayland_portal_restore_token";
 }
 
 }  // namespace
